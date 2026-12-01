@@ -141,6 +141,7 @@ pub fn run() {
             files::set_comment,
             files::set_favorite,
             files::move_entry,
+            files::move_entries,
             files::trash_entries,
             files::restore_entries,
             files::delete_permanent,

@@ -154,6 +154,14 @@ pub fn move_entry(
 }
 
 #[tauri::command]
+pub fn move_entries(state: State<'_, AppState>, ids: Vec<String>, parent_id: Option<String>, policy: Option<String>) -> Result<(), String> {
+    ensure_active(&state)?;
+    let mut slot = state.inner.lock().map_err(|_| "Erreur interne.".to_string())?;
+    let session = slot.session.as_mut().ok_or_else(|| Error::Locked.user_message())?;
+    session.move_entries_resolving(&ids, parent_id.as_deref(), policy.as_deref().unwrap_or("ask")).map_err(user_error)
+}
+
+#[tauri::command]
 pub fn trash_entries(state: State<'_, AppState>, ids: Vec<String>) -> Result<(), String> {
     ensure_active(&state)?;
     let mut slot = state.inner.lock().map_err(|_| "Erreur interne.".to_string())?;

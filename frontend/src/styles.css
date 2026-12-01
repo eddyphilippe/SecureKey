@@ -116,7 +116,7 @@ aside {
 .files.icons { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 0.8rem; align-content: start; }
 .item {
   display: grid;
-  grid-template-columns: 72px 1fr auto auto;
+  grid-template-columns: 24px 72px 1fr auto auto;
   gap: 0.8rem;
   align-items: center;
   padding: 0.55rem 0.7rem;
@@ -163,6 +163,11 @@ aside {
   .shell { grid-template-columns: 1fr; }
   aside { flex-direction: row; flex-wrap: wrap; }
   button.lock { margin-top: 0; }
-  .item { grid-template-columns: 64px 1fr; }
+  .item { grid-template-columns: 24px 64px 1fr; }
   .meta { display: none; }
 }
+
+.entry-check { width: 18px; height: 18px; padding: 0; margin: 0; accent-color: var(--teal); }
+.move-dialog { max-height: 85vh; overflow-y: auto; border: 1px solid var(--line); }
+.move-dialog::backdrop { background: rgb(0 0 0 / 40%); }
+.move-dialog button { margin: .25rem; }

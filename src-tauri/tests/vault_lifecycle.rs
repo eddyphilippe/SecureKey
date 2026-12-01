@@ -582,3 +582,84 @@ fn master_key_debug_is_redacted() {
     assert!(!rendered.to_lowercase().contains("ab"));
     assert!(rendered.contains("redacted"));
 }
+
+#[test]
+fn batch_moves_keep_subtrees_and_rollback_conflicts() {
+    let (dir, mut session) = vault();
+    let source = session.create_folder(None, "Source").unwrap();
+    let child = session.create_folder(Some(&source.id), "Enfant").unwrap();
+    let dest = session.create_folder(None, "Destination").unwrap();
+    let other = session.create_folder(None, "Autre").unwrap();
+    let path = dir.path().join("secret.txt");
+    write_bytes(&path, b"contenu conserve");
+    let file = session.import_file(&path, Some(&child.id), &mut crypto::NopProgress).unwrap();
+    session.move_entries(&[source.id.clone(), child.id.clone(), source.id.clone(), other.id.clone()], Some(&dest.id)).unwrap();
+    let children = session.list("folder", Some(&dest.id)).unwrap();
+    assert_eq!(children.len(), 2);
+    assert_eq!(session.list("folder", Some(&source.id)).unwrap()[0].id, child.id);
+    assert_eq!(session.list("folder", Some(&child.id)).unwrap()[0].id, file.id);
+    // Moving a folder inside its own subtree must leave the entire batch untouched.
+    assert!(session.move_entries(&[other.id.clone(), source.id.clone()], Some(&child.id)).is_err());
+    assert_eq!(session.list("folder", Some(&dest.id)).unwrap().len(), 2);
+    let conflict = session.create_folder(None, "Autre").unwrap();
+    assert!(session.move_entries(&[source.id.clone(), other.id.clone()], None).is_err());
+    assert_eq!(session.list("folder", Some(&dest.id)).unwrap().len(), 2);
+    assert!(session.list("folder", None).unwrap().iter().any(|e| e.id == conflict.id));
+    // Invalid IDs also roll back changes made earlier in the batch.
+    assert!(session.move_entries(&[source.id.clone(), "missing".into()], None).is_err());
+    session.trash_entries(&[source.id.clone(), child.id.clone()]).unwrap();
+    assert!(session.move_entries(&[file.id.clone()], None).is_err());
+    assert!(session.move_entries(&[other.id.clone()], Some(&child.id)).is_err());
+    session.restore_entries(&[source.id.clone()]).unwrap();
+    assert_eq!(session.list("folder", Some(&source.id)).unwrap()[0].id, child.id);
+    let export = dir.path().join("export");
+    fs::create_dir(&export).unwrap();
+    session.export_entries(&[file.id], &export, &mut crypto::NopProgress).unwrap();
+    assert_eq!(read_all(&export.join("secret.txt")), b"contenu conserve");
+    // Changes survive closing and reopening the encrypted index.
+    drop(session);
+    let reopened = open_vault(&dir.path().join("Vault"), password(), false).unwrap();
+    assert_eq!(reopened.list("folder", Some(&dest.id)).unwrap().len(), 2);
+}
+
+#[test]
+fn batch_move_rejects_duplicate_destination_names_and_read_only() {
+    let (dir, mut session) = vault();
+    let left = session.create_folder(None, "Gauche").unwrap();
+    let right = session.create_folder(None, "Droite").unwrap();
+    let a = session.create_folder(Some(&left.id), "Même nom").unwrap();
+    let b = session.create_folder(Some(&right.id), "Même nom").unwrap();
+    assert!(session.move_entries(&[a.id.clone(), b.id], None).is_err());
+    assert_eq!(session.list("folder", Some(&left.id)).unwrap().len(), 1);
+    assert_eq!(session.list("folder", Some(&right.id)).unwrap().len(), 1);
+    drop(session);
+    let mut readonly = open_vault(&dir.path().join("Vault"), password(), true).unwrap();
+    assert!(matches!(readonly.move_entries(&[a.id], None), Err(Error::ReadOnly)));
+}
+
+#[test]
+fn conflict_choices_preserve_contents_and_replace_to_trash() {
+    let (dir, mut session) = vault();
+    let src = session.create_folder(None, "Source").unwrap();
+    let dest = session.create_folder(None, "Destination").unwrap();
+    let old = session.create_folder(Some(&dest.id), "Dossier").unwrap();
+    let child = session.create_folder(Some(&old.id), "Ancien contenu").unwrap();
+    let incoming = session.create_folder(Some(&src.id), "Dossier").unwrap();
+    let ids = [incoming.id.clone()];
+    session.move_entries_resolving(&ids, Some(&dest.id), "skip").unwrap();
+    assert_eq!(session.list("folder", Some(&src.id)).unwrap()[0].id, incoming.id);
+    session.move_entries_resolving(&ids, Some(&dest.id), "keep").unwrap();
+    assert!(session.list("folder", Some(&dest.id)).unwrap().iter().any(|e| e.name == "Dossier (2)"));
+    let replacement = session.create_folder(Some(&src.id), "Dossier").unwrap();
+    session.move_entries_resolving(&[replacement.id.clone()], Some(&dest.id), "replace").unwrap();
+    assert!(session.list("trash", None).unwrap().iter().any(|e| e.id == old.id));
+    session.move_entries(&[replacement.id], Some(&src.id)).unwrap();
+    session.restore_entries(&[old.id.clone()]).unwrap();
+    assert_eq!(session.list("folder", Some(&old.id)).unwrap()[0].id, child.id);
+    let p = dir.path().join("note.txt"); write_bytes(&p, b"secret");
+    let a = session.import_file(&p, Some(&src.id), &mut NopProgress).unwrap();
+    session.import_file(&p, Some(&dest.id), &mut NopProgress).unwrap();
+    session.move_entries_resolving(&[a.id], Some(&dest.id), "keep").unwrap();
+    assert!(session.list("folder", Some(&dest.id)).unwrap().iter().any(|e| e.name == "note (2).txt"));
+    assert!(session.move_entries_resolving(&[dest.id.clone()], Some(&old.id), "replace").is_err());
+}

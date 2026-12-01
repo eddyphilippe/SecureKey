@@ -50,6 +50,7 @@ export const api = {
   rename: (id: string, name: string) => invoke<Entry>("rename_entry", { id, name }),
   comment: (id: string, comment: string) => invoke<Entry>("set_comment", { id, comment }),
   favorite: (id: string, favorite: boolean) => invoke<Entry>("set_favorite", { id, favorite }),
+  moveMany: (ids: string[], parentId: string | null, policy = "ask") => invoke<void>("move_entries", { ids, parentId, policy }),
   move: (id: string, parentId: string | null) => invoke<Entry>("move_entry", { id, parentId }),
   trash: (ids: string[]) => invoke<void>("trash_entries", { ids }),
   restore: (ids: string[]) => invoke<void>("restore_entries", { ids }),

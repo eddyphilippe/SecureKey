@@ -256,8 +256,23 @@ impl Catalog {
         Ok(())
     }
 
+    /// Keep a selected folder and its subtree together; ignore duplicate selections.
+    pub fn selection_roots(&self, ids: &[String]) -> Result<Vec<String>> {
+        for id in ids { self.entry(id)?; }
+        let mut roots = Vec::new();
+        for id in ids {
+            if !roots.contains(id) && !ids.iter().any(|other| other != id && self.is_descendant(other, id)) {
+                roots.push(id.clone());
+            }
+        }
+        Ok(roots)
+    }
+
     pub fn move_entry(&mut self, id: &str, new_parent: Option<String>, now_ms: u64) -> Result<()> {
         self.ensure_folder(new_parent.as_deref())?;
+        if self.hidden(self.entry(id)?) || new_parent.as_deref().map(|p| self.entry(p).map(|e| self.hidden(e))).transpose()?.unwrap_or(false) {
+            return Err(Error::NotFound);
+        }
         if new_parent.as_deref() == Some(id) {
             return Err(Error::InvalidName);
         }

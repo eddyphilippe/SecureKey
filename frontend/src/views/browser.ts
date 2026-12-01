@@ -2,7 +2,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 
 import { api, inTauri, onProgress, pickDirectory, pickFiles } from "../api";
 import { ask, confirmBox } from "../components/dialogs";
-import { state, update, type AppModel } from "../stores/session";
+import { state, subscribe, update, type AppModel } from "../stores/session";
 import type { Entry, ViewId } from "../types";
 
 const VIEWS: { id: ViewId; label: string }[] = [
@@ -15,17 +15,19 @@ const VIEWS: { id: ViewId; label: string }[] = [
 
 let dragInstalled = false;
 let poll = 0;
+let selectionAnchor: string | null = null;
 const dismissedTemps = new Set<string>();
 
 export async function refresh(): Promise<void> {
-  const current = state();
+  const current = { ...state() };
   if (current.screen !== "browser") return;
   const folderId = current.view === "folder" ? current.folderId : null;
   const [entries, crumbs] = await Promise.all([
     api.list(current.view, folderId),
     current.view === "folder" ? api.breadcrumbs(current.folderId) : Promise.resolve([]),
   ]);
-  update({ entries, crumbs });
+  if (state().screen !== "browser" || state().view !== current.view || state().folderId !== current.folderId) return;
+  update({ entries, crumbs, selected: state().selected.filter(id => entries.some(e => e.id === id)) });
 }
 
 export function renderBrowser(root: HTMLElement, model: AppModel): void {
@@ -90,6 +92,9 @@ function toolbar(model: AppModel): HTMLElement {
     action("Ajouter fichiers", readOnly || trash, () => void addFiles()),
     action("Ajouter dossier", readOnly || trash, () => void addFolder()),
     action("Créer dossier", readOnly || trash, () => void createFolder()),
+    action("Déplacer vers…", readOnly || trash || model.selected.length === 0, () => void moveSelected()),
+    action("Tout sélectionner", model.entries.length === 0, () => update({ selected: model.entries.map(e => e.id) })),
+    action("Désélectionner", model.selected.length === 0, () => update({ selected: [] })),
     action("Exporter", model.selected.length === 0, () => void exportSelected()),
     action(trash ? "Supprimer" : "Mettre à la corbeille", readOnly || model.selected.length === 0, () =>
       void removeSelected(trash),
@@ -166,9 +171,24 @@ function listing(model: AppModel): HTMLElement {
 }
 
 function row(entry: Entry, model: AppModel): HTMLElement {
-  const item = document.createElement(model.layout === "icons" ? "button" : "div");
+  const item = document.createElement("div");
+  item.tabIndex = 0;
   item.className = model.selected.includes(entry.id) ? "item selected" : "item";
-  if (model.layout === "icons") item.setAttribute("type", "button");
+  const check = document.createElement("input");
+  check.type = "checkbox";
+  check.className = "entry-check";
+  check.checked = model.selected.includes(entry.id);
+  check.setAttribute("aria-label", `Sélectionner ${entry.name}`);
+  check.addEventListener("click", event => {
+    event.stopPropagation();
+    select(entry.id, true, (event as MouseEvent).shiftKey);
+  });
+  check.addEventListener("dblclick", event => event.stopPropagation());
+  item.addEventListener("keydown", event => {
+    if (event.target !== item) return;
+    if (event.key === " ") { event.preventDefault(); select(entry.id, true, event.shiftKey); }
+    if (event.key === "Enter") { event.preventDefault(); void openEntry(entry); }
+  });
   const icon = document.createElement("span");
   icon.className = entry.kind === "folder" ? "glyph folder" : "glyph file";
   icon.textContent = entry.kind === "folder" ? "Dossier" : ext(entry.name);
@@ -181,10 +201,10 @@ function row(entry: Entry, model: AppModel): HTMLElement {
   const date = document.createElement("span");
   date.className = "meta";
   date.textContent = new Date(entry.modifiedMs).toLocaleString("fr");
-  item.append(icon, label, meta, date);
+  item.append(check, icon, label, meta, date);
   item.addEventListener("click", (event) => {
     const mouse = event as MouseEvent;
-    select(entry.id, mouse.metaKey || mouse.ctrlKey);
+    select(entry.id, mouse.metaKey || mouse.ctrlKey, mouse.shiftKey);
   });
   item.addEventListener("dblclick", () => void openEntry(entry));
   return item;
@@ -194,7 +214,7 @@ function status(model: AppModel): HTMLElement {
   const line = document.createElement("footer");
   line.className = "status";
   const count = document.createElement("span");
-  count.textContent = `${model.entries.length} élément${model.entries.length > 1 ? "s" : ""}`;
+  count.textContent = `${model.entries.length} élément(s) · ${model.selected.length} sélectionné(s)`;
   const lock = document.createElement("span");
   const seconds = model.info?.autoLockSecs ?? 0;
   lock.textContent = seconds === 0 ? "Verrouillage automatique désactivé" : `Verrouillage après ${labelFor(seconds)}`;
@@ -244,14 +264,85 @@ function action(label: string, disabled: boolean, run: () => void): HTMLButtonEl
   return button;
 }
 
-function select(id: string, additive: boolean): void {
+function select(id: string, additive: boolean, range = false): void {
   const current = state().selected;
+  const entries = state().entries;
+  const start = entries.findIndex(e => e.id === selectionAnchor);
+  const end = entries.findIndex(e => e.id === id);
+  if (range && start >= 0 && end >= 0) {
+    const ids = entries.slice(Math.min(start, end), Math.max(start, end) + 1).map(e => e.id);
+    update({ selected: additive ? [...new Set([...current, ...ids])] : ids });
+    return;
+  }
+  selectionAnchor = id;
   if (additive) {
     const selected = current.includes(id) ? current.filter((item) => item !== id) : [...current, id];
     update({ selected });
     return;
   }
   update({ selected: [id] });
+}
+
+async function moveSelected(): Promise<void> {
+  const ids = [...state().selected];
+  const vaultPath = state().info?.vaultPath;
+  if (!ids.length || state().info?.readOnly || state().view === "trash") return;
+  const dialog = document.createElement("dialog");
+  dialog.className = "dialog move-dialog";
+  dialog.setAttribute("aria-label", "Choisir le dossier de destination");
+  const title = document.createElement("h2");
+  title.textContent = `Déplacer ${ids.length} élément(s)`;
+  const path = document.createElement("p");
+  const folders = document.createElement("div");
+  const error = document.createElement("p"); error.className = "error";
+  const up = action("Dossier parent", true, () => void load(parent));
+  let unsubscribe: () => void = () => {};
+  const close = () => { unsubscribe(); dialog.close(); dialog.remove(); };
+  const cancel = action("Annuler", false, close);
+  const submit = action("Déplacer ici", true, () => {
+    if (state().screen !== "browser" || state().info?.vaultPath !== vaultPath) { close(); return; }
+    submit.disabled = true; up.disabled = true; folders.replaceChildren();
+    void performMove("ask");
+  });
+  async function performMove(policy: string): Promise<void> {
+    if (state().screen !== "browser" || state().info?.vaultPath !== vaultPath) { close(); return; }
+    submit.disabled = true; up.disabled = true; folders.replaceChildren();
+    try {
+      await api.moveMany(ids, destination, policy);
+      close(); update({ selected: [], error: null }); await refresh();
+    } catch (caught) {
+      if (!dialog.isConnected) return;
+      if (String(caught).includes("Un élément porte déjà ce nom")) {
+        error.textContent = "Des éléments portent déjà ce nom. Choix appliqué à tous les conflits : remplacer met les éléments existants et leur contenu à la corbeille, sans fusionner les dossiers.";
+        for (const [label, choice] of [["Ignorer", "skip"], ["Remplacer", "replace"], ["Garder les deux", "keep"]]) {
+          folders.append(action(label, false, () => void performMove(choice)));
+        }
+      } else { error.textContent = String(caught); await load(destination); }
+    }
+  }
+  let destination: string | null = null;
+  let parent: string | null = null;
+  let request = 0;
+  async function load(id: string | null): Promise<void> {
+    const token = ++request; submit.disabled = true; up.disabled = true; folders.replaceChildren();
+    try {
+      const [entries, crumbs] = await Promise.all([api.list("folder", id), api.breadcrumbs(id)]);
+      if (token !== request || !dialog.isConnected) return;
+      destination = id; parent = crumbs.length > 1 ? crumbs[crumbs.length - 2].id : null;
+      path.textContent = ["Coffre", ...crumbs.map(c => c.name)].join(" / ");
+      up.disabled = id === null;
+      for (const folder of entries.filter(e => e.kind === "folder" && !ids.includes(e.id))) {
+        folders.append(action(`📁 ${folder.name}`, false, () => void load(folder.id)));
+      }
+      if (!folders.children.length) { const empty = document.createElement("p"); empty.textContent = "Aucun sous-dossier disponible."; folders.append(empty); }
+      submit.disabled = false;
+    } catch (caught) { error.textContent = String(caught); }
+  }
+  dialog.append(title, path, up, folders, error, submit, cancel);
+  dialog.addEventListener("cancel", event => { event.preventDefault(); close(); });
+  document.body.append(dialog); dialog.showModal();
+  unsubscribe = subscribe(() => { if (state().screen !== "browser" || state().info?.vaultPath !== vaultPath) close(); });
+  cancel.focus(); await load(null);
 }
 
 async function addFiles(): Promise<void> {
@@ -294,7 +385,7 @@ async function removeSelected(permanent: boolean): Promise<void> {
   const ids = state().selected;
   if (ids.length === 0) return;
   const agreed = await confirmBox(
-    permanent ? "Supprimer définitivement" : "Mettre à la corbeille",
+    `${permanent ? "Supprimer définitivement" : "Mettre à la corbeille"} : ${ids.length} élément(s)`,
     permanent
       ? "Ces éléments seront retirés du coffre. Le fichier d'origine sur votre ordinateur n'est pas touché."
       : "Vous pourrez encore les restaurer depuis la corbeille.",

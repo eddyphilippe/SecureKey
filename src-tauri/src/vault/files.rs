@@ -98,12 +98,63 @@ impl VaultSession {
         })
     }
 
+    /// All changes are committed through one encrypted-index transaction.
+    pub fn move_entries(&mut self, ids: &[String], parent: Option<&str>) -> Result<()> {
+        self.move_entries_resolving(ids, parent, "ask")
+    }
+
+    pub fn move_entries_resolving(&mut self, ids: &[String], parent: Option<&str>, policy: &str) -> Result<()> {
+        if !["ask", "skip", "replace", "keep"].contains(&policy) { return Err(Error::Data); }
+        let parent = parent.map(str::to_string);
+        self.mutate(|catalog| {
+            catalog.ensure_folder(parent.as_deref())?;
+            let roots = catalog.selection_roots(ids)?;
+            let now = now_ms();
+            // Validate cycles and hidden entries before resolving any conflicts.
+            for id in &roots {
+                let mut probe = catalog.clone();
+                match probe.move_entry(id, parent.clone(), now) {
+                    Ok(()) | Err(Error::NameConflict) => {},
+                    Err(e) => return Err(e),
+                }
+            }
+            for id in roots {
+                let name = catalog.entry(&id)?.name.clone();
+                let conflict = catalog.entries.iter().find(|e| e.parent == parent && e.name == name && e.id != id && !e.trashed).map(|e| e.id.clone());
+                if let Some(other) = conflict {
+                    match policy {
+                        "skip" => continue,
+                        "replace" => { catalog.trash(&other, now)?; },
+                        "keep" => {
+                            let source = catalog.entry(&id)?;
+                            let (stem, ext) = if source.kind == EntryKind::File {
+                                name.rsplit_once('.').filter(|(s, _)| !s.is_empty()).map(|(s,e)| (s.to_string(), format!(".{e}"))).unwrap_or((name.clone(), String::new()))
+                            } else { (name.clone(), String::new()) };
+                            let mut n = 2;
+                            loop {
+                                let suffix = format!(" ({n}){ext}");
+                                let candidate = format!("{}{}", stem.chars().take(255usize.saturating_sub(suffix.chars().count())).collect::<String>(), suffix);
+                                if !catalog.name_taken(parent.as_deref(), &candidate, Some(&id)) {
+                                    catalog.entry_mut(&id)?.name = candidate; break;
+                                }
+                                n += 1;
+                            }
+                        },
+                        _ => return Err(Error::NameConflict),
+                    }
+                }
+                catalog.move_entry(&id, parent.clone(), now)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn trash_entries(&mut self, ids: &[String]) -> Result<()> {
         let ids = ids.to_vec();
         self.mutate(move |catalog| {
             let now = now_ms();
-            for id in &ids {
-                catalog.trash(id, now)?;
+            for id in catalog.selection_roots(&ids)? {
+                catalog.trash(&id, now)?;
             }
             Ok(())
         })
